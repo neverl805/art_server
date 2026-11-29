@@ -45,6 +45,8 @@ from app.models.log import (
     TraceMetrics,
     TraceSpan,
 )
+from app.utils.failure import failure_from_logs
+from app.utils.log_parser import LogParser
 
 
 CLUSTER_DIMENSIONS = {
@@ -107,6 +109,7 @@ class MonitorService:
         service_database: Path,
         service_url: str,
         service_admin_secret: str = "",
+        balance_service_url: str = "",
         ledger_backend: str = "sqlite",
         probe_timeout_seconds: float = 1,
         retention_days: int = 2,
@@ -119,6 +122,13 @@ class MonitorService:
         self.service_database = service_database
         self.service_url = service_url
         self.service_admin_secret = service_admin_secret
+        self.balance_service_url = balance_service_url.rstrip("/")
+        if self.balance_service_url:
+            endpoint = urllib.parse.urlsplit(self.balance_service_url)
+            if (endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1"
+                    or endpoint.path or endpoint.query or endpoint.fragment
+                    or endpoint.username or endpoint.password):
+                raise ValueError("balance administration must use an HTTP loopback origin")
         if ledger_backend not in ("sqlite", "go"):
             raise ValueError("unknown ledger backend")
         self.ledger_backend = ledger_backend
@@ -173,8 +183,14 @@ class MonitorService:
             if payload is not None
             else None
         )
+        balance_adjustment = (
+            method == "PATCH" and path.startswith("/admin/tokens/")
+            and isinstance(payload, dict)
+            and bool(payload.keys() & {"add_remaining", "subtract_remaining"})
+        )
+        endpoint = self.balance_service_url if balance_adjustment and self.balance_service_url else self.service_url
         request = urllib.request.Request(
-            f"{self.service_url}{path}",
+            f"{endpoint}{path}",
             data=body,
             method=method,
             headers={
@@ -185,7 +201,7 @@ class MonitorService:
         )
         try:
             with urllib.request.urlopen(
-                request, timeout=max(2, self.probe_timeout_seconds)
+                request, timeout=35 if balance_adjustment else max(2, self.probe_timeout_seconds)
             ) as response:
                 result = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as error:
@@ -536,17 +552,7 @@ class MonitorService:
     _TOKEN_MAP_TTL_SECONDS = 30.0
 
     def _token_for_hint(self, hint: object) -> str | None:
-        """Resolve a masked hint back to the token that produced it.
-
-        The service logs only the hint, deliberately -- log files are copied around and a raw
-        token in one is a working credential. The panel already displays plaintext tokens on
-        its own token page from this same read-only ledger, so resolving here moves nothing
-        new out of the box; it just stops the request list from being unattributable.
-
-        A hint is a suffix, so it is not guaranteed unique. When two tokens share one, this
-        returns `None` rather than naming the wrong customer -- a blank is recoverable, a
-        confident wrong answer is not.
-        """
+        """Resolve an exact hint only when it identifies one current ledger token."""
         if not hint:
             return None
         now = time.time()
@@ -568,7 +574,6 @@ class MonitorService:
                         ):
                             key = str(row["token_hint"])
                             value = row["token_value"]
-                            # Second sighting of a hint means it cannot identify anyone.
                             mapping[key] = None if key in mapping else (
                                 str(value) if value is not None else None
                             )
@@ -577,6 +582,38 @@ class MonitorService:
             cached = (now, mapping)
             self._token_map = cached
         return cached[1].get(str(hint))
+
+    def _token_for_summary(self, row: sqlite3.Row) -> str | None:
+        """Read the request's own full token, including from an older derived index."""
+        with self.repository.connection() as connection:
+            records = connection.execute(
+                """
+                SELECT event, attributes_json, raw_line FROM log_entries
+                WHERE request_id = ? AND event IN (
+                    'token_committed', 'token_refunded', 'token_reserved', 'request_payload'
+                )
+                ORDER BY CASE event
+                    WHEN 'token_committed' THEN 0 WHEN 'token_refunded' THEN 1
+                    WHEN 'token_reserved' THEN 2 ELSE 3 END, id DESC
+                """,
+                (row["request_id"],),
+            ).fetchall()
+        for record in records:
+            attributes = json.loads(record["attributes_json"] or "{}")
+            if isinstance(attributes, dict) and attributes.get("token_value"):
+                return str(attributes["token_value"])
+            entry = LogParser.parse_line(record["raw_line"])
+            if entry is None:
+                continue
+            value = entry.attributes.get("token_value")
+            if value:
+                return str(value)
+            payload = entry.attributes.get("payload")
+            if isinstance(payload, dict):
+                body = payload.get("body")
+                if isinstance(body, dict) and body.get("token"):
+                    return str(body["token"])
+        return self._token_for_hint(row["token_hint"])
 
     def get_token_usage(self) -> TokenUsage:
         if self.ledger_backend == "go":
@@ -707,6 +744,8 @@ class MonitorService:
         else:
             levels = {}
         columns = set(row.keys())
+        token_value = self._token_for_summary(row)
+        failure, detailed_error = failure_from_logs(logs)
         return LogGroup(
             request_id=str(row["request_id"]),
             session_id=str(row["session_id"]),
@@ -726,11 +765,12 @@ class MonitorService:
             attempts=row["attempts"],
             upstream_requests=row["upstream_requests"],
             direct=bool(row["direct"]) if row["direct"] is not None else None,
-            token_hint=row["token_hint"],
-            token_value=self._token_for_hint(row["token_hint"]),
+            token_hint=token_value or row["token_hint"],
+            token_value=token_value,
             token_remaining=row["token_remaining"],
             token_used=row["token_used"],
-            error=row["error"],
+            error=detailed_error or row["error"],
+            failure=failure,
             trace_metrics=TraceMetrics(
                 attempts=int(row["trace_attempts"] or 0),
                 queue_wait_ms=float(row["queue_wait_ms"] or 0),

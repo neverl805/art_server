@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.models.log import LogLevel, LogSearchParams, RequestOutcome
 from app.services.monitor_service import MonitorService, TokenAdminError
@@ -27,7 +27,11 @@ class TokenCreateRequest(BaseModel):
 
 
 class TokenUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     remaining: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    add_remaining: int | None = Field(default=None, ge=1, le=1_000_000_000, strict=True)
+    subtract_remaining: int | None = Field(default=None, ge=1, le=1_000_000_000, strict=True)
     used: int | None = Field(default=None, ge=0, le=1_000_000_000)
     enabled: bool | None = None
     expires_at: float | None = Field(default=None, ge=0)
@@ -36,6 +40,12 @@ class TokenUpdateRequest(BaseModel):
     def require_change(self) -> "TokenUpdateRequest":
         if not self.model_fields_set:
             raise ValueError("at least one token field is required")
+        adjustments = self.model_fields_set & {"add_remaining", "subtract_remaining"}
+        if adjustments:
+            if len(adjustments) != 1 or self.model_fields_set != adjustments:
+                raise ValueError("submit one balance adjustment separately from other edits")
+            if getattr(self, next(iter(adjustments))) is None:
+                raise ValueError("balance adjustment must be a positive integer")
         return self
 
 

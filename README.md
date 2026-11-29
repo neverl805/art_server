@@ -39,6 +39,22 @@ cp .env.example .env
 - `PATCH /api/logs/tokens/{token_id}`：更新次数、状态和过期时间。
 - `DELETE /api/logs/tokens/{token_id}`：删除没有进行中预留的 Token。
 
+次数增减使用同一 PATCH：`{"add_remaining": 100}` 添加 100 次，
+`{"subtract_remaining": 20}` 减少 20 次。数量必须为 1 到 1,000,000,000 的整数，
+单次只允许一个增减字段，不与直接编辑字段混用。监控后端原样转发增量，由账本
+按提交时余额原子调整；余额不足返回 409，不修改余额、已用次数、状态或过期时间。
+
+Rust 租约主节点可配置 `HCAPTCHA_BALANCE_ADMIN_URL=http://127.0.0.1:43339`，将次数
+增减转给 `hcaptcha-balance-admin`，其余管理和读取仍走 `HCAPTCHA_SERVICE_URL`。
+该进程使用现有主账本与管理密钥，不启动求解、租约维护或账户初始化；加次数允许与
+进行中的请求并存，减次数只使用尚未预留和租出的额度。监控不会重试增减操作；结果
+不确定时应先刷新余额。前端“编辑”仅修改状态和过期时间，次数使用“增减次数”。
+
+185 的控制进程由 `hcaptcha-balance-admin.service` 管理，二进制位于
+`/opt/hcaptcha-balance-admin/`，配置沿用 `/etc/hcaptcha-rust-main.env`，继续纳入原
+SQLite 备份。回退应用时恢复监控配置与前端入口，再停用控制进程；不可用旧账本备份
+覆盖回退期间已发生的消费或管理员调整。
+
 ## 保留与清理
 
 - 监控索引默认保留 2 天，由 `MONITOR_RETENTION_DAYS` 控制；后台每次同步都会删除过期日志、请求和链路 span，并移除已经不存在的日志源状态。
@@ -85,8 +101,21 @@ curl -s -o /dev/null -w '%{http_code}\n' http://<host>/hcp_solver/api/logs/overv
 
 ## Go 主账本部署
 
-189 主部署设置 `HCAPTCHA_LEDGER_BACKEND=go`、`HCAPTCHA_SERVICE_URL=http://127.0.0.1:43338`
+185 主部署设置 `HCAPTCHA_LEDGER_BACKEND=go`、`HCAPTCHA_SERVICE_URL=http://127.0.0.1:43338`
 和本机 Go admin secret，余额与管理操作均通过 Go `/admin/tokens`。此模式在 API 失败
-时报告不可用，绝不回退读取停用的 SQLite 快照。`MONITOR_NODES` 只配置当前 189、82，
+时报告不可用，绝不回退读取停用的 SQLite 快照。`MONITOR_NODES` 配置当前 189、82、103、185，
 私有 TLS 事件源通过该进程的 `SSL_CERT_FILE` 信任 peer CA。Go schema 2 平铺 trace
 与保留 Rust payload trace 均可解析。189/82 的监控入口按用户要求直接访问，不设置页面登录或 Nginx Basic Auth。
+
+103 事件源为 `https://103.170.155.4:43340`，使用独立 admin secret，凭据仅保留在
+私有 `.env`。主节点已信任 103 CA；重载监控后沿用原索引和游标，前端动态显示节点。
+
+185 事件源为 `https://185.13.159.168:43340`，使用独立 admin secret 和私有 CA。
+主节点已接入并保留原索引、游标；185 现已加入主池，native 权重为 2；四台入口统一按 189:82:103:185=1:3:4:2 分流。
+
+185 现有独立站点 `https://185.13.159.168/hcp_solver/`：复制 189 实际部署的前后端、
+Python 3.10 环境和一致性 SQLite 索引快照，并持续采集四台节点。后端由 Supervisor
+管理，固定的 Ubuntu 22.04 容器承载原虚拟环境，索引与日志均挂载到宿主持久目录。
+185 的管理请求经本机 Go 访问本机 PostgreSQL 可写主账本；四台 Go 均已切到 185。
+旧 189 监控进程停用且取消自启，其 Nginx 与 82/103 的网站入口统一转发到 185。
+189 的节点日志仍由本机 Go 提供，使用独立的新节点凭据；原中央管理凭据由 185 承接。历史索引中的退役节点记录保留，当前采集配置不连接退役节点。

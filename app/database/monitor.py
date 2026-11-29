@@ -521,7 +521,7 @@ class MonitorRepository:
                     entry.request_id,
                 ),
             )
-        elif entry.event == "request_completed":
+        elif entry.event in {"request_completed", "http_request_completed"}:
             connection.execute(
                 """
                 UPDATE request_summaries SET method = ?, path = ?, http_status = ?,
@@ -532,7 +532,7 @@ class MonitorRepository:
                 """,
                 (
                     attrs.get("method"),
-                    attrs.get("path"),
+                    attrs.get("path") or attrs.get("route"),
                     attrs.get("status"),
                     attrs.get("elapsed_ms"),
                     timestamp,
@@ -540,7 +540,7 @@ class MonitorRepository:
                     entry.request_id,
                 ),
             )
-        elif entry.event == "solver_queue":
+        elif entry.event in {"solver_queue", "solver_admitted"}:
             connection.execute(
                 "UPDATE request_summaries SET queue_wait_ms = ? WHERE request_id = ?",
                 (attrs.get("queue_ms"), entry.request_id),
@@ -550,7 +550,8 @@ class MonitorRepository:
                 """
                 UPDATE request_summaries SET outcome = 'success', target_host = ?,
                     attempts = ?, duration_ms = ?,
-                    upstream_requests = MAX(COALESCE(upstream_requests, 0), ?),
+                    upstream_requests = CASE WHEN ? IS NULL THEN upstream_requests
+                        ELSE MAX(COALESCE(upstream_requests, 0), ?) END,
                     direct = ?
                 WHERE request_id = ?
                 """,
@@ -558,6 +559,7 @@ class MonitorRepository:
                     attrs.get("host"),
                     attrs.get("attempt"),
                     float(attrs.get("elapsed", 0)) * 1000,
+                    attrs.get("requests"),
                     attrs.get("requests"),
                     int(bool(attrs.get("direct"))),
                     entry.request_id,
@@ -580,13 +582,19 @@ class MonitorRepository:
             connection.execute(
                 """
                 UPDATE request_summaries SET outcome = 'failure', target_host = ?,
-                    attempts = ?, duration_ms = ?, has_error = 1
+                    attempts = ?, duration_ms = ?, has_error = 1,
+                    upstream_requests = CASE WHEN ? IS NULL THEN upstream_requests
+                        ELSE MAX(COALESCE(upstream_requests, 0), ?) END,
+                    error = COALESCE(?, error)
                 WHERE request_id = ?
                 """,
                 (
                     attrs.get("host"),
                     attrs.get("attempts"),
                     float(attrs.get("elapsed", 0)) * 1000,
+                    attrs.get("requests"),
+                    attrs.get("requests"),
+                    attrs.get("error"),
                     entry.request_id,
                 ),
             )
@@ -596,12 +604,13 @@ class MonitorRepository:
                 outcome_sql = "CASE WHEN outcome = 'success' THEN outcome ELSE 'failure' END"
             connection.execute(
                 f"""
-                UPDATE request_summaries SET token_hint = ?, token_remaining = ?,
-                    token_used = COALESCE(?, token_used), error = COALESCE(?, error),
+                UPDATE request_summaries SET token_hint = COALESCE(?, ?), token_remaining = ?,
+                    token_used = COALESCE(?, token_used), error = COALESCE(error, ?),
                     outcome = {outcome_sql}
                 WHERE request_id = ?
                 """,
                 (
+                    attrs.get("token_value"),
                     attrs.get("token_hint"),
                     attrs.get("remaining"),
                     attrs.get("used"),
@@ -609,6 +618,34 @@ class MonitorRepository:
                     entry.request_id,
                 ),
             )
+        elif entry.event == "native_failure_detail":
+            failure = attrs.get("failure")
+            if isinstance(failure, dict):
+                connection.execute(
+                    "UPDATE request_summaries SET error = ? WHERE request_id = ?",
+                    (failure.get("message") or attrs.get("error"), entry.request_id),
+                )
+        elif entry.event == "native_solve_stage_failed":
+            failure = attrs.get("failure")
+            detail = (
+                failure.get("message")
+                if isinstance(failure, dict)
+                else f"{attrs.get('stage', 'direct_solve')}: {attrs.get('reason', 'unknown')}"
+            )
+            connection.execute(
+                "UPDATE request_summaries SET error = ? WHERE request_id = ?",
+                (detail, entry.request_id),
+            )
+        elif entry.event == "response_payload":
+            payload = attrs.get("payload")
+            body = payload.get("body") if isinstance(payload, dict) else None
+            if isinstance(body, dict):
+                failure = body.get("failure")
+                detail = failure.get("message") if isinstance(failure, dict) else body.get("message")
+                connection.execute(
+                    "UPDATE request_summaries SET error = COALESCE(?, error) WHERE request_id = ?",
+                    (detail, entry.request_id),
+                )
         elif entry.event == "token_rejected":
             connection.execute(
                 """
@@ -699,7 +736,9 @@ class MonitorRepository:
         assignments = ", ".join(f"{key} = ?" for key in column_values)
         values = list(column_values.values())
         http_items = timing.get("http")
-        http_count = len(http_items) if isinstance(http_items, list) else 0
+        http_count = timing.get("request_count")
+        if http_count is None:
+            http_count = len(http_items) if isinstance(http_items, list) else None
         connection.execute(
             f"""
             UPDATE request_summaries SET
@@ -711,7 +750,8 @@ class MonitorRepository:
                 sandbox_peak_memory_bytes = MAX(
                     COALESCE(sandbox_peak_memory_bytes, 0), ?
                 ),
-                upstream_requests = COALESCE(upstream_requests, 0) + ?,
+                upstream_requests = CASE WHEN ? IS NULL THEN upstream_requests
+                    ELSE COALESCE(upstream_requests, 0) + ? END,
                 {assignments}
             WHERE request_id = ?
             """,
@@ -723,6 +763,7 @@ class MonitorRepository:
                 float(timing.get("sandbox_engine_total_ms") or 0),
                 int(timing.get("sandbox_peak_memory_bytes") or 0),
                 http_count,
+                http_count,
                 *values,
                 request_id,
             ),
@@ -731,6 +772,32 @@ class MonitorRepository:
             "DELETE FROM request_spans WHERE request_id = ? AND attempt = ?",
             (request_id, attempt),
         )
+        # SafariBox's native bridge does not time individual requests, so timing.http
+        # items carry no per-request start/duration (they would otherwise persist as
+        # 0 ms and every request row would read 0 ms). Anchor them to the REAL solve
+        # window taken from the phase timeline and spread them monotonically by order,
+        # so the request chain shows a sensible position. Phase spans keep their own
+        # measured durations; precise per-request latency needs bridge-level timing.
+        http_items = timing.get("http") if isinstance(timing.get("http"), list) else []
+        phase_items = timing.get("phases") if isinstance(timing.get("phases"), list) else []
+        window_start = 0.0
+        window_end = float(timing.get("total_ms") or 0.0)
+        if phase_items:
+            starts = [
+                p["start_ms"]
+                for p in phase_items
+                if isinstance(p, dict) and isinstance(p.get("start_ms"), (int, float))
+            ]
+            ends = [
+                (p.get("start_ms") or 0) + (p.get("duration_ms") or 0)
+                for p in phase_items
+                if isinstance(p, dict)
+            ]
+            if starts:
+                window_start = float(min(starts))
+            if ends:
+                window_end = max(window_start, float(max(ends)))
+        http_slot = (window_end - window_start) / len(http_items) if http_items else 0.0
         for category, source_key in (
             ("http", "http"),
             ("sandbox", "sandbox"),
@@ -746,6 +813,12 @@ class MonitorRepository:
                 duration = raw_item.get("duration_ms")
                 if duration is None:
                     duration = raw_item.get("wall_ms") or 0
+                start_ms = raw_item.get("start_ms")
+                # Untimed http request: place it on the real solve window by order.
+                if category == "http" and start_ms is None and http_slot > 0:
+                    start_ms = window_start + (index - 1) * http_slot
+                    if not duration:
+                        duration = http_slot
                 connection.execute(
                     """
                     INSERT INTO request_spans (
@@ -760,7 +833,7 @@ class MonitorRepository:
                         category,
                         sequence,
                         _span_name(category, raw_item),
-                        raw_item.get("start_ms"),
+                        start_ms,
                         float(duration),
                         raw_item.get("method"),
                         raw_item.get("host"),
