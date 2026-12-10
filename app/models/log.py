@@ -240,7 +240,11 @@ class TokenState(BaseModel):
     token: str | None = None
     token_hint: str
     remaining: int
+    leased_available: int = 0
+    total_remaining: int = 0
     used: int
+    leased_used: int = 0
+    total_used: int = 0
     pending: int
     enabled: bool
     expires_at: float | None = None
@@ -249,7 +253,11 @@ class TokenState(BaseModel):
 class TokenUsage(BaseModel):
     available: bool
     remaining: int = 0
+    leased_available: int = 0
+    total_remaining: int = 0
     used: int = 0
+    leased_used: int = 0
+    total_used: int = 0
     pending: int = 0
     tokens: list[TokenState] = Field(default_factory=list)
 

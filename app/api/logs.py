@@ -32,6 +32,7 @@ class TokenUpdateRequest(BaseModel):
     remaining: int | None = Field(default=None, ge=0, le=1_000_000_000)
     add_remaining: int | None = Field(default=None, ge=1, le=1_000_000_000, strict=True)
     subtract_remaining: int | None = Field(default=None, ge=1, le=1_000_000_000, strict=True)
+    zero_remaining: bool | None = Field(default=None, strict=True)
     used: int | None = Field(default=None, ge=0, le=1_000_000_000)
     enabled: bool | None = None
     expires_at: float | None = Field(default=None, ge=0)
@@ -40,11 +41,19 @@ class TokenUpdateRequest(BaseModel):
     def require_change(self) -> "TokenUpdateRequest":
         if not self.model_fields_set:
             raise ValueError("at least one token field is required")
-        adjustments = self.model_fields_set & {"add_remaining", "subtract_remaining"}
+        adjustments = self.model_fields_set & {
+            "add_remaining",
+            "subtract_remaining",
+            "zero_remaining",
+        }
         if adjustments:
             if len(adjustments) != 1 or self.model_fields_set != adjustments:
                 raise ValueError("submit one balance adjustment separately from other edits")
-            if getattr(self, next(iter(adjustments))) is None:
+            field_name = next(iter(adjustments))
+            if field_name == "zero_remaining":
+                if self.zero_remaining is not True:
+                    raise ValueError("zero_remaining must be true")
+            elif getattr(self, field_name) is None:
                 raise ValueError("balance adjustment must be a positive integer")
         return self
 

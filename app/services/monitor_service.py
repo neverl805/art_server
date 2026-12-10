@@ -194,7 +194,9 @@ class MonitorService:
         balance_adjustment = (
             method == "PATCH" and path.startswith("/admin/tokens/")
             and isinstance(payload, dict)
-            and bool(payload.keys() & {"add_remaining", "subtract_remaining"})
+            and bool(
+                payload.keys() & {"add_remaining", "subtract_remaining", "zero_remaining"}
+            )
         )
         endpoint = self.balance_service_url if balance_adjustment and self.balance_service_url else self.service_url
         request = urllib.request.Request(
@@ -645,7 +647,15 @@ class MonitorService:
                 raw_rows = data.get("tokens")
                 if not isinstance(raw_rows, list):
                     return TokenUsage(available=False)
-                rows = [dict(row, token_value=row.get("token")) for row in raw_rows]
+                rows = [
+                    dict(
+                        row,
+                        token_value=row.get("token"),
+                        leased_available=int(row.get("leased_available") or 0),
+                        leased_used=int(row.get("leased_used") or 0),
+                    )
+                    for row in raw_rows
+                ]
             except (TokenAdminError, TypeError, ValueError):
                 # A stopped SQLite snapshot must never replace the live Go balances.
                 return TokenUsage(available=False)
@@ -656,17 +666,41 @@ class MonitorService:
             try:
                 with closing(sqlite3.connect(uri, uri=True, timeout=2)) as connection:
                     connection.row_factory = sqlite3.Row
-                    rows = connection.execute(
-                        """
-                        SELECT t.token_value, t.token_hint, t.remaining, t.used,
-                               t.enabled, t.expires_at,
-                               COUNT(r.reservation_id) AS pending
-                        FROM api_tokens t
-                        LEFT JOIN token_reservations r
-                          ON r.token_hash = t.token_hash AND r.status = 'pending'
-                        GROUP BY t.token_hash ORDER BY t.created_at
-                        """
-                    ).fetchall()
+                    has_leases = connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_leases'"
+                    ).fetchone() is not None
+                    if has_leases:
+                        rows = connection.execute(
+                            """
+                            SELECT t.token_value, t.token_hint, t.remaining, t.used,
+                                   t.enabled, t.expires_at,
+                                   COUNT(r.reservation_id) AS pending,
+                                   COALESCE((SELECT SUM(granted - consumed)
+                                             FROM token_leases l
+                                             WHERE l.token_hash = t.token_hash AND l.status = 'open'), 0) AS leased_available,
+                                   COALESCE((SELECT SUM(consumed)
+                                             FROM token_leases l
+                                             WHERE l.token_hash = t.token_hash AND l.status = 'open'), 0) AS leased_used
+                            FROM api_tokens t
+                            LEFT JOIN token_reservations r
+                              ON r.token_hash = t.token_hash AND r.status = 'pending'
+                            GROUP BY t.token_hash ORDER BY t.created_at
+                            """
+                        ).fetchall()
+                    else:
+                        rows = connection.execute(
+                            """
+                            SELECT t.token_value, t.token_hint, t.remaining, t.used,
+                                   t.enabled, t.expires_at,
+                                   COUNT(r.reservation_id) AS pending,
+                                   0 AS leased_available,
+                                   0 AS leased_used
+                            FROM api_tokens t
+                            LEFT JOIN token_reservations r
+                              ON r.token_hash = t.token_hash AND r.status = 'pending'
+                            GROUP BY t.token_hash ORDER BY t.created_at
+                            """
+                        ).fetchall()
             except (sqlite3.Error, OSError):
                 return TokenUsage(available=False)
         tokens = [
@@ -678,7 +712,11 @@ class MonitorService:
                 ),
                 token_hint=str(row["token_hint"]),
                 remaining=int(row["remaining"]),
+                leased_available=int(row["leased_available"]),
+                total_remaining=int(row["remaining"]) + int(row["leased_available"]),
                 used=int(row["used"]),
+                leased_used=int(row["leased_used"]),
+                total_used=int(row["used"]) + int(row["leased_used"]),
                 pending=int(row["pending"]),
                 enabled=bool(row["enabled"]),
                 expires_at=float(row["expires_at"]) if row["expires_at"] is not None else None,
@@ -692,10 +730,18 @@ class MonitorService:
             if token.enabled
             and (token.expires_at is None or token.expires_at > now)
         ]
+        remaining = sum(token.remaining for token in active_tokens)
+        leased_available = sum(token.leased_available for token in active_tokens)
+        used = sum(token.used for token in tokens)
+        leased_used = sum(token.leased_used for token in tokens)
         return TokenUsage(
             available=True,
-            remaining=sum(token.remaining for token in active_tokens),
-            used=sum(token.used for token in tokens),
+            remaining=remaining,
+            leased_available=leased_available,
+            total_remaining=remaining + leased_available,
+            used=used,
+            leased_used=leased_used,
+            total_used=used + leased_used,
             pending=sum(token.pending for token in tokens),
             tokens=tokens,
         )

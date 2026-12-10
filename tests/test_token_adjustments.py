@@ -38,6 +38,31 @@ class TokenAdjustmentTest(TestCase):
                 self.assertEqual(response.json()["data"], {"remaining": 125, "used": 7})
                 upstream.assert_called_once_with("PATCH", "/admin/tokens/synthetic-id", {field: 25})
 
+    def test_zero_remaining_is_forwarded_through_balance_endpoint(self):
+        with patch.object(
+            self.monitor,
+            "_token_admin_request",
+            return_value={"remaining": 0, "leased_available": 0, "total_remaining": 0, "used": 7},
+        ) as upstream:
+            response = self.client.patch(
+                "/api/logs/tokens/synthetic-id", json={"zero_remaining": True}
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["data"]["total_remaining"], 0)
+            upstream.assert_called_once_with(
+                "PATCH", "/admin/tokens/synthetic-id", {"zero_remaining": True}
+            )
+
+        self.monitor.balance_service_url = "http://127.0.0.1:43339"
+        with patch("urllib.request.urlopen") as upstream:
+            upstream.return_value.__enter__.return_value.read.return_value = (
+                b'{"code":200,"data":{"remaining":0,"leased_available":0,"total_remaining":0}}'
+            )
+            self.monitor.update_token_record("synthetic-id", {"zero_remaining": True})
+            request = upstream.call_args.args[0]
+            self.assertEqual(request.full_url, "http://127.0.0.1:43339/admin/tokens/synthetic-id")
+            self.assertEqual(upstream.call_args.kwargs["timeout"], 35)
+
     def test_invalid_adjustments_never_reach_the_ledger(self):
         invalid = [
             {"add_remaining": 1, "subtract_remaining": 1},
@@ -46,6 +71,12 @@ class TokenAdjustmentTest(TestCase):
             {"add_remaining": 1, "enabled": True},
             {"add_remaining": 1, "expires_at": None},
             {"add_remaining": 1, "typo": 2},
+            {"zero_remaining": False},
+            {"zero_remaining": 1},
+            {"zero_remaining": "true"},
+            {"zero_remaining": None},
+            {"zero_remaining": True, "enabled": False},
+            {"zero_remaining": True, "add_remaining": 1},
         ]
         for field in ("add_remaining", "subtract_remaining"):
             invalid.extend({field: amount} for amount in [0, -1, 1.5, 1.0, True, "5", None, 1_000_000_001])

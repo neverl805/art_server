@@ -31,7 +31,22 @@ class GoLedgerTest(TestCase):
             result = self.monitor.get_token_usage()
         self.assertTrue(result.available)
         self.assertEqual((result.remaining, result.used, result.pending), (7, 3, 1))
+        self.assertEqual((result.leased_available, result.total_remaining), (0, 7))
         self.assertEqual(result.tokens[0].token, 'synthetic-token')
+
+    def test_live_api_balances_include_leased_quota(self):
+        data = {'tokens': [{
+            'token': 'leased-token', 'token_hint': 'leased-token',
+            'remaining': 0, 'leased_available': 14, 'total_remaining': 14,
+            'used': 6609, 'leased_used': 3, 'total_used': 6612,
+            'pending': 0, 'enabled': True, 'expires_at': None,
+        }]}
+        with patch.object(self.monitor, 'list_token_records', return_value=data):
+            result = self.monitor.get_token_usage()
+        self.assertTrue(result.available)
+        self.assertEqual((result.remaining, result.leased_available, result.total_remaining), (0, 14, 14))
+        self.assertEqual((result.used, result.leased_used, result.total_used), (6609, 3, 6612))
+        self.assertEqual(result.tokens[0].total_remaining, 14)
 
     def test_api_failure_never_falls_back_to_sqlite(self):
         self.monitor.service_database.write_text('old snapshot is not a live ledger')
