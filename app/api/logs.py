@@ -79,6 +79,9 @@ def get_request_list(
     request: Request,
     host: str | None = None,
     request_id: str | None = None,
+    session_id: str | None = None,
+    token: str | None = None,
+    token_exact: bool = False,
     outcome: RequestOutcome | None = None,
     level: LogLevel | None = None,
     ip: str | None = None,
@@ -94,6 +97,9 @@ def get_request_list(
     params = LogSearchParams(
         host=host,
         request_id=request_id,
+        session_id=session_id,
+        token=token,
+        token_exact=token_exact,
         outcome=outcome,
         level=level,
         ip=ip,
@@ -107,6 +113,11 @@ def get_request_list(
         page_size=page_size,
     )
     return _success(_service(request).search_requests(params))
+
+
+@router.get("/token-options", summary="List tokens available for log filtering")
+def get_token_filter_options(request: Request) -> dict[str, Any]:
+    return _success(_service(request).get_token_filter_options())
 
 
 @router.get(

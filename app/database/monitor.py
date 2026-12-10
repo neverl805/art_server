@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Any, Iterable, Iterator
 
 from app.models.log import LogEntry
 from app.utils.log_parser import LogParser
@@ -93,6 +93,33 @@ TRACE_COLUMNS: dict[str, str] = {
     "timestamp_quantum_ms": "REAL",
     "trace_json": "TEXT",
 }
+
+
+def _extract_request_payload_token(attrs: dict[str, Any]) -> str | None:
+    """Return a non-empty customer token recorded inside a `request_payload` event."""
+    payload = attrs.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    body = payload.get("body")
+    if not isinstance(body, dict):
+        return None
+    token = body.get("token")
+    if isinstance(token, str):
+        stripped = token.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def _preferred_summary_token(attrs: dict[str, Any]) -> str | None:
+    """Pick the full token when present, falling back to the masked hint."""
+    for key in ("token_value", "token_hint"):
+        value = attrs.get(key)
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                return stripped
+    return None
 
 
 def _span_name(category: str, item: dict[str, object]) -> str:
@@ -317,6 +344,83 @@ class MonitorRepository:
                 "ON request_summaries(proxy_country, proxy_asn, proxy_endpoint_key, "
                 "started_epoch DESC)"
             )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_requests_token_started "
+                "ON request_summaries(token_hint, started_epoch DESC)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_requests_path_started "
+                "ON request_summaries(path, started_epoch DESC)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_requests_session_started "
+                "ON request_summaries(session_id, started_epoch DESC)"
+            )
+            self._backfill_missing_summary_tokens(connection)
+
+    @staticmethod
+    def _update_summary_token(
+        connection: sqlite3.Connection,
+        request_id: str,
+        candidate: str | None,
+    ) -> None:
+        if not candidate:
+            return
+        if candidate.startswith("***"):
+            connection.execute(
+                """
+                UPDATE request_summaries SET token_hint = ?
+                WHERE request_id = ? AND (token_hint IS NULL OR token_hint = '')
+                """,
+                (candidate, request_id),
+            )
+        else:
+            connection.execute(
+                "UPDATE request_summaries SET token_hint = ? WHERE request_id = ?",
+                (candidate, request_id),
+            )
+
+    def _backfill_missing_summary_tokens(
+        self, connection: sqlite3.Connection, limit: int = 500
+    ) -> None:
+        """Populate `token_hint` on recent solve summaries that rejected/failed before reservation."""
+        missing_rows = connection.execute(
+            """
+            SELECT request_id FROM request_summaries
+            WHERE path IN (?, ?) AND (token_hint IS NULL OR token_hint = '')
+            ORDER BY started_epoch DESC LIMIT ?
+            """,
+            (*SOLVE_PATHS, limit),
+        ).fetchall()
+        for missing in missing_rows:
+            request_id = str(missing["request_id"])
+            entries = connection.execute(
+                """
+                SELECT event, attributes_json FROM log_entries
+                WHERE request_id = ? AND event IN (
+                    'token_committed', 'token_refunded', 'token_reserved',
+                    'request_payload', 'token_rejected', 'token_checked'
+                )
+                ORDER BY id DESC
+                """,
+                (request_id,),
+            ).fetchall()
+            resolved: str | None = None
+            for entry in entries:
+                attrs = json.loads(entry["attributes_json"] or "{}")
+                if not isinstance(attrs, dict):
+                    continue
+                candidate = (
+                    _extract_request_payload_token(attrs)
+                    if entry["event"] == "request_payload"
+                    else _preferred_summary_token(attrs)
+                )
+                if candidate:
+                    resolved = candidate
+                    if not candidate.startswith("***"):
+                        break
+            if resolved:
+                self._update_summary_token(connection, request_id, resolved)
 
     def source_state(self, path: str) -> sqlite3.Row | None:
         with self.connection() as connection:
@@ -604,19 +708,24 @@ class MonitorRepository:
                 outcome_sql = "CASE WHEN outcome = 'success' THEN outcome ELSE 'failure' END"
             connection.execute(
                 f"""
-                UPDATE request_summaries SET token_hint = COALESCE(?, ?), token_remaining = ?,
+                UPDATE request_summaries SET token_remaining = ?,
                     token_used = COALESCE(?, token_used), error = COALESCE(error, ?),
                     outcome = {outcome_sql}
                 WHERE request_id = ?
                 """,
                 (
-                    attrs.get("token_value"),
-                    attrs.get("token_hint"),
                     attrs.get("remaining"),
                     attrs.get("used"),
                     attrs.get("error"),
                     entry.request_id,
                 ),
+            )
+            self._update_summary_token(
+                connection, entry.request_id, _preferred_summary_token(attrs)
+            )
+        elif entry.event == "request_payload":
+            self._update_summary_token(
+                connection, entry.request_id, _extract_request_payload_token(attrs)
             )
         elif entry.event == "native_failure_detail":
             failure = attrs.get("failure")
@@ -653,6 +762,13 @@ class MonitorRepository:
                 WHERE request_id = ?
                 """,
                 (f"token rejected: {attrs.get('reason', 'unknown')}", entry.request_id),
+            )
+            self._update_summary_token(
+                connection, entry.request_id, _preferred_summary_token(attrs)
+            )
+        elif entry.event == "token_checked":
+            self._update_summary_token(
+                connection, entry.request_id, _preferred_summary_token(attrs)
             )
         elif entry.event in {"validation_failed", "unhandled_error"}:
             connection.execute(

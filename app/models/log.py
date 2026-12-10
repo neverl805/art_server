@@ -184,6 +184,9 @@ class LogSearchParams(BaseModel):
     #: showed before it had more than one and therefore stays the default.
     host: str | None = None
     request_id: str | None = None
+    session_id: str | None = None
+    token: str | None = None
+    token_exact: bool = False
     outcome: RequestOutcome | None = None
     level: LogLevel | None = None
     ip: str | None = None
@@ -195,6 +198,20 @@ class LogSearchParams(BaseModel):
     include_non_solve: bool = False
     page: int = Field(1, ge=1)
     page_size: int = Field(20, ge=1, le=100)
+
+
+class TokenFilterOption(BaseModel):
+    token: str
+    token_hint: str | None = None
+    request_count: int = 0
+    last_seen: datetime | None = None
+    remaining: int | None = None
+    used: int | None = None
+    enabled: bool | None = None
+
+
+class TokenFilterOptionList(BaseModel):
+    tokens: list[TokenFilterOption] = Field(default_factory=list)
 
 
 class TimelinePoint(BaseModel):

@@ -40,6 +40,8 @@ from app.models.log import (
     SourceStatus,
     TargetStat,
     TimelinePoint,
+    TokenFilterOption,
+    TokenFilterOptionList,
     TokenState,
     TokenUsage,
     TraceMetrics,
@@ -70,6 +72,12 @@ CLUSTER_DIMENSIONS = {
 _BOOL_FINGERPRINT_FIELDS = frozenset(
     {"locale_geo_match", "timezone_geo_match", "visible"}
 )
+
+
+def _like_contains(value: str) -> str:
+    """Wrap *value* as a literal SQLite ``LIKE ... ESCAPE '\\'`` substring pattern."""
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 
 def _fingerprint_from_row(row: sqlite3.Row) -> FingerprintSnapshot:
@@ -358,8 +366,20 @@ class MonitorService:
             clauses.append("r.host = ?")
             values.append(params.host)
         if params.request_id:
-            clauses.append("r.request_id LIKE ?")
-            values.append(f"%{params.request_id}%")
+            clauses.append("r.request_id LIKE ? ESCAPE '\\'")
+            values.append(_like_contains(params.request_id.strip()))
+        session_query = (params.session_id or "").strip()
+        if session_query:
+            clauses.append("r.session_id LIKE ? ESCAPE '\\'")
+            values.append(_like_contains(session_query))
+        token_query = (params.token or "").strip()
+        if token_query:
+            if params.token_exact:
+                clauses.append("r.token_hint = ?")
+                values.append(token_query)
+            else:
+                clauses.append("COALESCE(r.token_hint, '') LIKE ? ESCAPE '\\'")
+                values.append(_like_contains(token_query))
         if params.outcome:
             clauses.append("r.outcome = ?")
             values.append(params.outcome.value)
@@ -389,12 +409,15 @@ class MonitorService:
             values.append(f"%{params.module}%")
         if params.keyword:
             clauses.append(
-                "(COALESCE(r.error, '') LIKE ? OR COALESCE(r.target_host, '') LIKE ? "
+                "(COALESCE(r.error, '') LIKE ? ESCAPE '\\' "
+                "OR COALESCE(r.target_host, '') LIKE ? ESCAPE '\\' "
+                "OR COALESCE(r.token_hint, '') LIKE ? ESCAPE '\\' "
+                "OR COALESCE(r.session_id, '') LIKE ? ESCAPE '\\' "
                 "OR EXISTS (SELECT 1 FROM log_entries l "
-                "WHERE l.request_id = r.request_id AND l.message LIKE ?))"
+                "WHERE l.request_id = r.request_id AND l.message LIKE ? ESCAPE '\\'))"
             )
-            keyword = f"%{params.keyword}%"
-            values.extend((keyword, keyword, keyword))
+            keyword = _like_contains(params.keyword.strip())
+            values.extend((keyword, keyword, keyword, keyword, keyword))
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         offset = (params.page - 1) * params.page_size
         with self.repository.connection() as connection:
@@ -676,6 +699,73 @@ class MonitorService:
             pending=sum(token.pending for token in tokens),
             tokens=tokens,
         )
+
+    def get_token_filter_options(self) -> TokenFilterOptionList:
+        """Return recent observed and active ledger tokens ordered by recent activity."""
+        with self.repository.connection() as connection:
+            observed_rows = connection.execute(
+                """
+                SELECT token_hint AS token_key,
+                       COUNT(*) AS request_count,
+                       MAX(started_at) AS last_seen
+                FROM request_summaries
+                WHERE path IN (?, ?)
+                  AND token_hint IS NOT NULL
+                  AND token_hint != ''
+                GROUP BY token_hint
+                ORDER BY MAX(started_epoch) DESC
+                LIMIT 200
+                """,
+                SOLVE_PATHS,
+            ).fetchall()
+
+        usage = self.get_token_usage()
+        ledger_by_token: dict[str, TokenState] = {}
+        ledger_by_hint: dict[str, TokenState | None] = {}
+        if usage.available:
+            for item in usage.tokens:
+                if item.token:
+                    ledger_by_token[item.token] = item
+                hint = item.token_hint
+                ledger_by_hint[hint] = None if hint in ledger_by_hint else item
+
+        options: list[TokenFilterOption] = []
+        seen: set[str] = set()
+        for row in observed_rows:
+            token_key = str(row["token_key"])
+            if token_key in seen:
+                continue
+            seen.add(token_key)
+            ledger = ledger_by_token.get(token_key) or ledger_by_hint.get(token_key)
+            options.append(
+                TokenFilterOption(
+                    token=token_key,
+                    token_hint=ledger.token_hint if ledger else token_key,
+                    request_count=int(row["request_count"]),
+                    last_seen=datetime.fromisoformat(str(row["last_seen"])),
+                    remaining=ledger.remaining if ledger else None,
+                    used=ledger.used if ledger else None,
+                    enabled=ledger.enabled if ledger else None,
+                )
+            )
+        if usage.available:
+            for item in usage.tokens:
+                label = item.token or item.token_hint
+                if not label or label in seen:
+                    continue
+                seen.add(label)
+                options.append(
+                    TokenFilterOption(
+                        token=label,
+                        token_hint=item.token_hint,
+                        request_count=0,
+                        last_seen=None,
+                        remaining=item.remaining,
+                        used=item.used,
+                        enabled=item.enabled,
+                    )
+                )
+        return TokenFilterOptionList(tokens=options)
 
     def get_source_status(self) -> SourceStatus:
         # Sources are remote nodes now, so there is no local byte count to report: the log
